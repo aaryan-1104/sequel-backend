@@ -42,15 +42,14 @@ router.post("/subscribe", async (req, res) => {
   }
 
   // Allow anonymous / guest device registration with a fallback identifier
-  if (!userId) {
-    userId = req.body.userId || "guest-" + Buffer.from(subscription.endpoint).toString("base64").slice(0, 16);
-  }
+  const resolvedUserId: string =
+    userId || req.body.userId || "guest-" + Buffer.from(subscription.endpoint).toString("base64").slice(0, 16);
 
   const p256dh = subscription.keys?.p256dh || null;
   const auth = subscription.keys?.auth || null;
 
   const success = await savePushSubscription({
-    userId,
+    userId: resolvedUserId,
     type: type || "web",
     endpoint: subscription.endpoint,
     p256dh,
@@ -81,12 +80,11 @@ router.post("/register-fcm", async (req, res) => {
     userId = await getUserIdByToken(token);
   }
 
-  if (!userId) {
-    userId = req.body.userId || "guest-" + Buffer.from(fcmToken).toString("base64").slice(0, 16);
-  }
+  const resolvedUserId: string =
+    userId || req.body.userId || "guest-" + Buffer.from(fcmToken).toString("base64").slice(0, 16);
 
   const success = await saveFcmToken({
-    userId,
+    userId: resolvedUserId,
     fcmToken,
     deviceInfo: deviceInfo || req.headers["user-agent"] || undefined,
   });

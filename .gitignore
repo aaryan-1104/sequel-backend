@@ -1,6 +1,8 @@
 node_modules/
 dist/
-.env
+.env*
+!.env.example
+.env.sentry-build-plugin
 .DS_Store
 *.log
 
@@ -9,5 +11,6 @@ GEMINI.md
 AGENTS.md
 .agents/
 .gemini/
+docs/project/
 tasks/
 test_results.md

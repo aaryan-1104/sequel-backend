@@ -20,7 +20,8 @@ import {
   deleteUserItem,
   saveUserDiaryEntry,
   deleteUserDiaryEntry,
-  softDeleteAllUserData
+  softDeleteAllUserData,
+  purgeUserAccount
 } from "../services/db.js";
 import { signJwtToken } from "../utils/jwt.js";
 import { adminAuth, adminDb } from "../config/firebase.js";
@@ -63,7 +64,7 @@ export async function verifyPassword(password: string, salt: string, hash: strin
 
 // REGISTER ENDPOINT
 router.post("/register", async (req, res) => {
-  const { username, password, email, avatar, bio, genres } = req.body;
+  const { username, password, email, avatar, bio, genres, firebaseUid } = req.body;
   
   const rawEmail = (email || (username && username.includes('@') ? username : '')).trim();
   if (!rawEmail || !rawEmail.includes('@')) {
@@ -79,11 +80,32 @@ router.post("/register", async (req, res) => {
 
   const existingUser = await findUserByUsernameOrEmail(rawEmail);
   if (existingUser) {
-    return res.status(400).json({ error: "This email address is already registered." });
+    let shouldPurgeStaleAccount = false;
+
+    if (adminAuth) {
+      try {
+        const fbRecord = await adminAuth.getUserByEmail(rawEmail);
+        // If client just created a brand-new Firebase user for an email whose old DB record
+        // belonged to a deleted Firebase account, purge the stale DB user and data.
+        if (firebaseUid && existingUser.id !== firebaseUid && fbRecord.uid === firebaseUid && !fbRecord.emailVerified) {
+          shouldPurgeStaleAccount = true;
+        }
+      } catch (fbErr: any) {
+        if (fbErr?.code === "auth/user-not-found") {
+          shouldPurgeStaleAccount = true;
+        }
+      }
+    }
+
+    if (shouldPurgeStaleAccount) {
+      await purgeUserAccount(existingUser.id);
+    } else {
+      return res.status(400).json({ error: "This email address is already registered." });
+    }
   }
 
   const { salt, hash } = await hashPassword(password);
-  const userId = `user-${Date.now()}`;
+  const userId = (typeof firebaseUid === "string" && firebaseUid.trim()) ? firebaseUid.trim() : `user-${Date.now()}`;
   const newUser: DbUser = {
     id: userId,
     username: derivedUsername,
@@ -98,16 +120,22 @@ router.post("/register", async (req, res) => {
 
   await saveUser(newUser);
   
-  // Initialize user details
+  // Initialize user details and mark onboarding incomplete until completed on client
   await saveUserData(userId, [], [], []);
+  await saveUserSettingsAndCollections(userId, { settings: { onboardingCompleted: false } });
 
-  // Create stateless signed JWT session token
-  const token = signJwtToken(userId);
-  await createSession(userId, token);
+  // Only issue an active session token on /register when Firebase Admin is not configured
+  // (when Firebase Admin is active, users must verify their email and sign in via /login).
+  let token: string | undefined;
+  if (!adminAuth) {
+    token = signJwtToken(userId);
+    await createSession(userId, token);
+  }
 
   return res.json({
     success: true,
-    token,
+    ...(token ? { token } : { requiresVerification: true }),
+    isNewUser: true,
     user: {
       id: userId,
       username: newUser.username,
@@ -133,6 +161,9 @@ router.post("/login", async (req, res) => {
   let user = await findUserByUsernameOrEmail(username);
 
   let isPasswordValid = false;
+  let isNewUser = false;
+
+  let isFirebaseEmailVerified = false;
 
   // 1. If client provided a Firebase ID token (e.g. authenticated via Firebase client or after password reset)
   if (idToken && adminAuth) {
@@ -141,19 +172,31 @@ router.post("/login", async (req, res) => {
       const decodedEmail = decoded.email?.toLowerCase().trim();
       const inputEmail = username.toLowerCase().trim();
       if (decodedEmail && (decodedEmail === inputEmail || (user && user.email?.toLowerCase().trim() === decodedEmail))) {
+        if (!decoded.email_verified) {
+          return res.status(403).json({
+            error: "Please verify your email address before logging in.",
+            requiresVerification: true,
+            email: decodedEmail
+          });
+        }
+        isFirebaseEmailVerified = true;
         isPasswordValid = true;
         // If user exists, sync new password hash to database so both systems remain in sync
         if (user) {
           const { salt, hash } = await hashPassword(password);
           user.salt = salt;
           user.hash = hash;
-          if (decoded.uid && user.id !== decoded.uid) {
-            await mergeUserData(user.id, decoded.uid);
+          const oldUserId = user.id;
+          if (decoded.uid && oldUserId !== decoded.uid) {
             user.id = decoded.uid;
+            await saveUser(user);
+            await mergeUserData(oldUserId, decoded.uid);
+          } else {
+            await saveUser(user);
           }
-          await saveUser(user);
         } else {
           // If user exists in Firebase Auth but not yet in DB, create record
+          isNewUser = true;
           const userId = decoded.uid || `user-${Date.now()}`;
           const derivedUsername = decoded.name || inputEmail.split('@')[0] || 'User';
           const { salt, hash } = await hashPassword(password);
@@ -170,6 +213,7 @@ router.post("/login", async (req, res) => {
           };
           await saveUser(user);
           await saveUserData(user.id, [], [], []);
+          await saveUserSettingsAndCollections(user.id, { settings: { onboardingCompleted: false } });
         }
       }
     } catch (err: any) {
@@ -186,6 +230,36 @@ router.post("/login", async (req, res) => {
     return res.status(401).json({ error: "Invalid username, email, or password." });
   }
 
+  // 3. Enforce Firebase email verification even on username / password-fallback logins
+  if (!isFirebaseEmailVerified && adminAuth && user.email) {
+    try {
+      const fbRecord = await adminAuth.getUserByEmail(user.email);
+      if (!fbRecord.emailVerified) {
+        return res.status(403).json({
+          error: "Please verify your email address before logging in.",
+          requiresVerification: true,
+          email: user.email
+        });
+      }
+    } catch (fbLookupErr: any) {
+      if (fbLookupErr?.code === "auth/user-not-found") {
+        await purgeUserAccount(user.id);
+        return res.status(401).json({ error: "Invalid username, email, or password." });
+      }
+      console.error("Firebase email verification check failed in /login:", fbLookupErr?.message || fbLookupErr);
+      return res.status(503).json({ error: "Unable to verify email status. Please try again." });
+    }
+  }
+
+  if (!isNewUser) {
+    try {
+      const existingData: any = await getUserData(user.id);
+      if (existingData?.settings?.onboardingCompleted === false) {
+        isNewUser = true;
+      }
+    } catch {}
+  }
+
   // Create stateless signed JWT session token
   const token = signJwtToken(user.id);
   await createSession(user.id, token);
@@ -193,6 +267,7 @@ router.post("/login", async (req, res) => {
   return res.json({
     success: true,
     token,
+    isNewUser,
     user: {
       id: user.id,
       username: user.username,
@@ -252,6 +327,8 @@ router.post("/google", async (req, res) => {
       user = await findUserById(verifiedUid);
     }
 
+    let isNewUser = !user;
+
     if (!user) {
       const userId = verifiedUid || `google-${Date.now()}`;
       const username = verifiedDisplayName || (verifiedEmail ? verifiedEmail.split('@')[0] : 'User');
@@ -268,9 +345,11 @@ router.post("/google", async (req, res) => {
       };
       await saveUser(user);
       await saveUserData(user.id, [], [], []);
+      await saveUserSettingsAndCollections(user.id, { settings: { onboardingCompleted: false } });
     } else {
-      if (verifiedUid && user.id !== verifiedUid) {
-        await mergeUserData(user.id, verifiedUid);
+      const oldUserId = user.id;
+      const needsUidMigration = Boolean(verifiedUid && oldUserId !== verifiedUid);
+      if (needsUidMigration && verifiedUid) {
         user.id = verifiedUid;
       }
       let updated = false;
@@ -282,9 +361,18 @@ router.post("/google", async (req, res) => {
         user.username = verifiedDisplayName;
         updated = true;
       }
-      if (updated || (verifiedUid && user.id === verifiedUid)) {
+      if (updated || needsUidMigration) {
         await saveUser(user);
       }
+      if (needsUidMigration && verifiedUid) {
+        await mergeUserData(oldUserId, verifiedUid);
+      }
+      try {
+        const existingData: any = await getUserData(user.id);
+        if (existingData?.settings?.onboardingCompleted === false) {
+          isNewUser = true;
+        }
+      } catch {}
     }
 
     const token = signJwtToken(user.id);
@@ -293,6 +381,7 @@ router.post("/google", async (req, res) => {
     return res.json({
       success: true,
       token,
+      isNewUser,
       user: {
         id: user.id,
         username: user.username,

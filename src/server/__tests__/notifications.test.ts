@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import request from "supertest";
 import { app } from "../../../server.js";
-import { getVapidPublicKey } from "../services/pushService.js";
+import { getVapidPublicKey, filterReleaseRadarItems } from "../services/pushService.js";
 
 describe("Notifications API Routes", () => {
   it("GET /api/notifications/vapid-public-key returns a valid public key", async () => {
@@ -86,5 +86,54 @@ describe("Notifications API Routes", () => {
     expect(res.body.success).toBe(true);
     expect(typeof res.body.usersChecked).toBe("number");
     expect(typeof res.body.notificationsSent).toBe("number");
+  });
+
+  it("filterReleaseRadarItems matches canonical nextEpisodeAirDate and backlog premieres while skipping abandoned/watched", () => {
+    const today = "2026-11-28";
+    const matches = filterReleaseRadarItems(
+      [
+        {
+          id: "tv-1",
+          title: "Severance",
+          type: "tv",
+          status: "in-progress",
+          tvSpecifics: {
+            nextEpisodeAirDate: today,
+            nextEpisode: { seasonNumber: 2, episodeNumber: 3 },
+          },
+          watchedEpisodes: {},
+        },
+        {
+          id: "movie-1",
+          title: "Future Sci-Fi",
+          type: "movie",
+          status: "backlog",
+          releaseDate: today,
+        },
+        {
+          id: "tv-watched",
+          title: "Already Seen",
+          type: "tv",
+          status: "in-progress",
+          tvSpecifics: {
+            nextEpisodeAirDate: today,
+            nextEpisode: { seasonNumber: 1, episodeNumber: 2 },
+          },
+          watchedEpisodes: { S1E2: true },
+        },
+        {
+          id: "movie-abandoned",
+          title: "Dropped Film",
+          type: "movie",
+          status: "abandoned",
+          releaseDate: today,
+        },
+      ],
+      today
+    );
+
+    expect(matches.map((m) => m.id)).toEqual(["tv-1", "movie-1"]);
+    expect(matches[0].badge).toBe("S02E03");
+    expect(matches[1].badge).toBe("Digital Premiere");
   });
 });

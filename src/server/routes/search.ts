@@ -40,7 +40,7 @@ router.all("/search", async (req, res) => {
         ...(isBearer && { Authorization: `Bearer ${tmdbKey}` })
       };
       
-      const tmdbRes = await fetch(tmdbUrl, { headers });
+      const tmdbRes = await fetch(tmdbUrl, { headers, signal: AbortSignal.timeout(3500) });
       console.log(`[TMDB Search] Request: ${tmdbUrl.replace(tmdbKey, 'HIDDEN_KEY')}`);
       console.log(`[TMDB Search] Response Status: ${tmdbRes.status}`);
 
@@ -79,7 +79,7 @@ router.all("/search", async (req, res) => {
         results = await Promise.all(results.map(async (res: any) => {
           const detailUrl = `https://api.themoviedb.org/3/${res.type}/${res._originalId}?append_to_response=credits&language=en-US${!isBearer ? `&api_key=${tmdbKey}` : ''}`;
           try {
-            const detailRes = await fetch(detailUrl, { headers });
+            const detailRes = await fetch(detailUrl, { headers, signal: AbortSignal.timeout(3000) });
             if (detailRes.ok) {
               const detailData = await detailRes.json();
               if (detailData.genres) res.genres = detailData.genres.map((g: any) => g.name);

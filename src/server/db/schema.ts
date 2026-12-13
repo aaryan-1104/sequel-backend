@@ -1,4 +1,4 @@
-import { pgTable, text, real, integer, boolean, jsonb, index, primaryKey } from "drizzle-orm/pg-core";
+import { pgTable, text, real, integer, boolean, jsonb, index, primaryKey, foreignKey } from "drizzle-orm/pg-core";
 
 export const users = pgTable("users", {
   id: text("id").primaryKey(),
@@ -181,12 +181,18 @@ export const userLibrary = pgTable("user_library", {
 ]);
 
 export const customListItems = pgTable("custom_list_items", {
-  listId: text("list_id").notNull().references(() => customLists.id, { onDelete: "cascade" }),
+  userId: text("user_id").notNull(),
+  listId: text("list_id").notNull(),
   mediaId: text("media_id").notNull().references(() => canonicalMedia.id, { onDelete: "cascade" }),
   position: integer("position").notNull(),
   notes: text("notes"),
   addedAt: text("added_at").notNull()
 }, (table) => [
-  primaryKey({ columns: [table.listId, table.mediaId] }),
-  index("idx_custom_list_items_order").on(table.listId, table.position),
+  primaryKey({ columns: [table.userId, table.listId, table.mediaId] }),
+  foreignKey({
+    columns: [table.userId, table.listId],
+    foreignColumns: [customLists.userId, customLists.id],
+    name: "fk_custom_list_items_list",
+  }).onDelete("cascade").onUpdate("cascade"),
+  index("idx_custom_list_items_order").on(table.userId, table.listId, table.position),
 ]);

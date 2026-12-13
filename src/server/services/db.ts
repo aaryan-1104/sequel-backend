@@ -8,12 +8,13 @@ import {
   customLists, 
   userSettings, 
   sessions,
+  userPushSubscriptions,
   canonicalMedia,
   mediaExternalIds,
   userLibrary,
   customListItems
 } from "../db/schema.js";
-import { eq, or, sql, and, ne, isNull, asc, gt } from "drizzle-orm";
+import { eq, or, sql, and, ne, isNull, asc, gt, inArray } from "drizzle-orm";
 
 export interface DbUser {
   id: string;
@@ -517,7 +518,7 @@ export async function getUserData(userId: string) {
             or(eq(customLists.isDeleted, false), isNull(customLists.isDeleted))
           )
         ),
-        db.select().from(customListItems).orderBy(asc(customListItems.position)),
+        db.select().from(customListItems).where(eq(customListItems.userId, userId)).orderBy(asc(customListItems.position)),
         db.select().from(userSettings).where(eq(userSettings.userId, userId)).limit(1)
       ]);
 
@@ -1070,12 +1071,13 @@ export async function saveUserCustomLists(userId: string, lists: any[]) {
             }).onConflictDoNothing();
 
             await db.insert(customListItems).values({
+              userId,
               listId: sId,
               mediaId: canonicalId,
               position: pos++,
               addedAt: new Date().toISOString()
             }).onConflictDoUpdate({
-              target: [customListItems.listId, customListItems.mediaId],
+              target: [customListItems.userId, customListItems.listId, customListItems.mediaId],
               set: { position: pos - 1 }
             });
           }
@@ -1227,6 +1229,38 @@ export async function softDeleteAllUserData(userId: string) {
       dismissedRecommendations: [],
       settings: {}
     });
+  }
+}
+
+export async function purgeUserAccount(userId: string) {
+  if (!userId) return;
+  await softDeleteAllUserData(userId);
+  inMemoryUsers.delete(userId);
+  inMemoryUserData.delete(userId);
+  userDataCache.delete(userId);
+
+  if (isDatabaseConfigured() && db) {
+    try {
+      await db.delete(sessions).where(eq(sessions.userId, userId));
+      await db.delete(diaryEntries).where(eq(diaryEntries.userId, userId));
+      await db.delete(userSettings).where(eq(userSettings.userId, userId));
+      await db.delete(userPushSubscriptions).where(eq(userPushSubscriptions.userId, userId));
+      await db.delete(userLibrary).where(eq(userLibrary.userId, userId));
+      await db.delete(mediaItems).where(eq(mediaItems.userId, userId));
+      await db.delete(customLists).where(eq(customLists.userId, userId));
+      await db.delete(users).where(eq(users.id, userId));
+    } catch (err: any) {
+      console.error("PostgreSQL error (purgeUserAccount):", err.message);
+    }
+  }
+
+  if (adminDb) {
+    try {
+      await adminDb.collection("user_data").doc(userId).delete();
+      await adminDb.collection("users").doc(userId).delete();
+    } catch (err: any) {
+      console.error("Firestore error (purgeUserAccount):", err.message);
+    }
   }
 }
 
@@ -1809,14 +1843,126 @@ export async function mergeUserData(fromUserId: string, toUserId: string) {
   userDataCache.delete(fromUserId);
   userDataCache.delete(toUserId);
 
+  // Keep in-memory fallback synchronized
+  const fromMemData = inMemoryUserData.get(fromUserId);
+  if (fromMemData) {
+    const toMemData = inMemoryUserData.get(toUserId);
+    if (!toMemData) {
+      inMemoryUserData.set(toUserId, fromMemData);
+    }
+    inMemoryUserData.delete(fromUserId);
+  }
+
   if (isDatabaseConfigured() && db) {
     try {
-      await db.update(userLibrary).set({ userId: toUserId }).where(eq(userLibrary.userId, fromUserId));
-      await db.update(mediaItems).set({ userId: toUserId }).where(eq(mediaItems.userId, fromUserId));
-      await db.update(diaryEntries).set({ userId: toUserId }).where(eq(diaryEntries.userId, fromUserId));
-      await db.update(customLists).set({ userId: toUserId }).where(eq(customLists.userId, fromUserId));
-      await db.delete(userSettings).where(eq(userSettings.userId, toUserId));
-      await db.update(userSettings).set({ userId: toUserId }).where(eq(userSettings.userId, fromUserId));
+      await db.transaction(async (tx) => {
+        // 1. Ensure target user exists so child foreign keys never fail
+        const existingTargetUsers = await tx.select().from(users).where(eq(users.id, toUserId)).limit(1);
+        const existingSourceUsers = await tx.select().from(users).where(eq(users.id, fromUserId)).limit(1);
+        const sourceUser = existingSourceUsers[0];
+
+        if (existingTargetUsers.length === 0) {
+          if (sourceUser) {
+            await tx.insert(users).values({
+              id: toUserId,
+              username: sourceUser.username,
+              email: sourceUser.email,
+              salt: sourceUser.salt,
+              hash: sourceUser.hash,
+              avatar: sourceUser.avatar,
+              bio: sourceUser.bio,
+              genres: sourceUser.genres,
+              tmdbSessionId: sourceUser.tmdbSessionId,
+              tmdbAccountId: sourceUser.tmdbAccountId,
+              tmdbAccessToken: sourceUser.tmdbAccessToken,
+              createdAt: sourceUser.createdAt,
+            });
+          } else {
+            // Neither user exists in DB; nothing valid to merge into
+            return;
+          }
+        }
+
+        // 2. Migrate composite-PK child tables conflict-free
+        const migrateComposite = async (
+          table: any,
+          userCol: any,
+          keyCol: any
+        ) => {
+          const toRows = await tx.select({ k: keyCol }).from(table).where(eq(userCol, toUserId));
+          const conflictingKeys = toRows.map((r: any) => r.k).filter(Boolean);
+          if (conflictingKeys.length > 0) {
+            await tx.delete(table).where(and(eq(userCol, fromUserId), inArray(keyCol, conflictingKeys)));
+          }
+          await tx.update(table).set({ userId: toUserId }).where(eq(userCol, fromUserId));
+        };
+
+        await migrateComposite(userLibrary, userLibrary.userId, userLibrary.mediaId);
+        await migrateComposite(mediaItems, mediaItems.userId, mediaItems.id);
+        await migrateComposite(diaryEntries, diaryEntries.userId, diaryEntries.id);
+        // Remove conflicting composite customListItems before reassigning customLists userId
+        const existingTargetListItems = await tx
+          .select({ listId: customListItems.listId, mediaId: customListItems.mediaId })
+          .from(customListItems)
+          .where(eq(customListItems.userId, toUserId));
+        for (const item of existingTargetListItems) {
+          await tx
+            .delete(customListItems)
+            .where(
+              and(
+                eq(customListItems.userId, fromUserId),
+                eq(customListItems.listId, item.listId),
+                eq(customListItems.mediaId, item.mediaId)
+              )
+            );
+        }
+        await migrateComposite(customLists, customLists.userId, customLists.id);
+
+        // 3. Merge userSettings safely (single PK on user_id)
+        const [fromSettings] = await tx.select().from(userSettings).where(eq(userSettings.userId, fromUserId)).limit(1);
+        const [toSettings] = await tx.select().from(userSettings).where(eq(userSettings.userId, toUserId)).limit(1);
+
+        if (fromSettings && !toSettings) {
+          await tx.update(userSettings).set({ userId: toUserId }).where(eq(userSettings.userId, fromUserId));
+        } else if (fromSettings && toSettings) {
+          const fromColls = Array.isArray(fromSettings.customCollections) ? fromSettings.customCollections : [];
+          const toColls = Array.isArray(toSettings.customCollections) ? toSettings.customCollections : [];
+          const mergedColls = [...toColls];
+          for (const c of fromColls) {
+            const cKey = typeof c === "string" ? c : c?.id || c?.name;
+            const exists = mergedColls.some((tc: any) => (typeof tc === "string" ? tc : tc?.id || tc?.name) === cKey);
+            if (!exists) mergedColls.push(c);
+          }
+
+          const fromDismissed = Array.isArray(fromSettings.dismissedRecommendations) ? fromSettings.dismissedRecommendations : [];
+          const toDismissed = Array.isArray(toSettings.dismissedRecommendations) ? toSettings.dismissedRecommendations : [];
+          const mergedDismissed = Array.from(new Set([...toDismissed, ...fromDismissed]));
+
+          const fromPrefs = (fromSettings.settings && typeof fromSettings.settings === "object") ? fromSettings.settings : {};
+          const toPrefs = (toSettings.settings && typeof toSettings.settings === "object") ? toSettings.settings : {};
+
+          await tx
+            .update(userSettings)
+            .set({
+              customCollections: mergedColls,
+              dismissedRecommendations: mergedDismissed,
+              settings: { ...fromPrefs, ...toPrefs },
+              updatedAt: new Date().toISOString(),
+            })
+            .where(eq(userSettings.userId, toUserId));
+
+          await tx.delete(userSettings).where(eq(userSettings.userId, fromUserId));
+        }
+
+        // 4. Reassign active sessions & push subscriptions
+        await tx.update(sessions).set({ userId: toUserId }).where(eq(sessions.userId, fromUserId));
+        await tx.update(userPushSubscriptions).set({ userId: toUserId }).where(eq(userPushSubscriptions.userId, fromUserId));
+
+        // 5. Remove superseded source user row after all children have moved cleanly
+        if (sourceUser) {
+          await tx.delete(users).where(eq(users.id, fromUserId));
+        }
+      });
     } catch (err: any) {
       console.error("PostgreSQL error (mergeUserData):", err.message);
     }

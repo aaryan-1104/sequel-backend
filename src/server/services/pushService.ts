@@ -1,7 +1,7 @@
 import webpush from "web-push";
 import { db } from "../db/index.js";
-import { userPushSubscriptions, mediaItems } from "../db/schema.js";
-import { eq, and, inArray } from "drizzle-orm";
+import { userPushSubscriptions, mediaItems, userLibrary, canonicalMedia } from "../db/schema.js";
+import { eq, and, inArray, ne } from "drizzle-orm";
 import crypto from "crypto";
 import { adminMessaging } from "../config/firebase.js";
 
@@ -260,6 +260,98 @@ export async function sendPushToUser(
   }
 }
 
+export interface ReleaseRadarCandidate {
+  id: string;
+  title: string;
+  type: string;
+  status: string;
+  releaseDate?: string | null;
+  tvSpecifics?: any;
+  watchedEpisodes?: Record<string, boolean> | null;
+}
+
+export interface ReleaseRadarMatch {
+  id: string;
+  title: string;
+  type: string;
+  badge: string;
+}
+
+/**
+ * Pure filter extracting today's matching releases across canonical and legacy library rows.
+ */
+export function filterReleaseRadarItems(
+  userItems: ReleaseRadarCandidate[],
+  dateStr: string
+): ReleaseRadarMatch[] {
+  const matches: ReleaseRadarMatch[] = [];
+  const seenIds = new Set<string>();
+  const activeStatuses = new Set(["backlog", "in-progress", "watchlist", "planning"]);
+
+  for (const item of userItems) {
+    if (!item || !item.id || seenIds.has(item.id)) continue;
+    if (item.status === "abandoned" || item.status === "dropped" || item.status === "deleted") continue;
+
+    const specifics = (item.tvSpecifics && typeof item.tvSpecifics === "object") ? item.tvSpecifics : {};
+    const watchedMap = (item.watchedEpisodes || specifics.watchedEpisodes || {}) as Record<string, boolean>;
+    const nextEp = specifics.nextEpisode || specifics.nextEpisodeToAir;
+    const nextAirRaw: string | undefined =
+      nextEp?.airDate || specifics.nextEpisodeAirDate || specifics.nextAirDate;
+    const nextAir = typeof nextAirRaw === "string" && /^\d{4}-\d{2}-\d{2}/.test(nextAirRaw)
+      ? nextAirRaw.slice(0, 10)
+      : null;
+
+    if (item.type === "tv" && nextAir === dateStr) {
+      const sNum = nextEp?.seasonNumber;
+      const eNum = nextEp?.episodeNumber;
+      if (sNum && eNum) {
+        const epKey = `S${sNum}E${eNum}`;
+        if (watchedMap[epKey]) continue;
+        if (item.status === "completed") {
+          const totalS = specifics.totalSeasons || 1;
+          const curS = specifics.currentSeason;
+          const cutoff = curS ? Math.min(totalS, curS) : totalS;
+          if (sNum <= cutoff) continue;
+        }
+      } else if (item.status === "completed") {
+        continue;
+      }
+
+      seenIds.add(item.id);
+      const formattedEp =
+        sNum && eNum
+          ? `S${String(sNum).padStart(2, "0")}E${String(eNum).padStart(2, "0")}`
+          : null;
+      matches.push({
+        id: item.id,
+        title: item.title,
+        type: item.type,
+        badge: specifics.nextEpisodeBadge || formattedEp || "New Episode",
+      });
+      continue;
+    }
+
+    if (!activeStatuses.has(item.status)) continue;
+
+    const relDate =
+      typeof item.releaseDate === "string" && /^\d{4}-\d{2}-\d{2}/.test(item.releaseDate)
+        ? item.releaseDate.slice(0, 10)
+        : null;
+
+    if (relDate === dateStr) {
+      seenIds.add(item.id);
+      matches.push({
+        id: item.id,
+        title: item.title,
+        type: item.type,
+        badge: item.type === "tv" ? "Series Premiere" : item.type === "book" ? "Book Release" : "Digital Premiere",
+      });
+    }
+  }
+
+  return matches;
+}
+
 export async function dispatchDailyReleaseRadar(targetDateIso?: string): Promise<{
   usersChecked: number;
   notificationsSent: number;
@@ -276,32 +368,45 @@ export async function dispatchDailyReleaseRadar(targetDateIso?: string): Promise
     let notificationsSent = 0;
 
     for (const userId of userIds) {
-      // 2. Query user's active watchlist / in-progress library items
-      const userItems = await db
-        .select()
+      // 2. Query canonical user_library joined with canonical_media + legacy media_items fallback
+      const canonicalRows = await db
+        .select({
+          id: userLibrary.mediaId,
+          title: canonicalMedia.title,
+          type: canonicalMedia.type,
+          status: userLibrary.status,
+          releaseDate: canonicalMedia.releaseDate,
+          tvSpecifics: userLibrary.tvSpecifics,
+          watchedEpisodes: userLibrary.watchedEpisodes,
+        })
+        .from(userLibrary)
+        .innerJoin(canonicalMedia, eq(userLibrary.mediaId, canonicalMedia.id))
+        .where(and(eq(userLibrary.userId, userId), ne(userLibrary.status, "deleted")));
+
+      const legacyRows = await db
+        .select({
+          id: mediaItems.id,
+          title: mediaItems.title,
+          type: mediaItems.type,
+          status: mediaItems.status,
+          releaseDate: mediaItems.releaseDate,
+          tvSpecifics: mediaItems.tvSpecifics,
+          watchedEpisodes: mediaItems.watchedEpisodes,
+        })
         .from(mediaItems)
         .where(
           and(
             eq(mediaItems.userId, userId),
-            inArray(mediaItems.status, ["watchlist", "in-progress", "planning"])
+            ne(mediaItems.status, "deleted"),
+            inArray(mediaItems.status, ["backlog", "in-progress", "completed", "watchlist", "planning"])
           )
         );
 
+      // Canonical rows take precedence if both tables have the item
+      const combinedItems: ReleaseRadarCandidate[] = [...canonicalRows, ...legacyRows];
+
       // 3. Find items releasing today
-      const todayReleases = userItems.filter((item) => {
-        // Direct movie / show release date match
-        if (item.releaseDate && item.releaseDate.slice(0, 10) === dateStr) {
-          return true;
-        }
-
-        // Check episode specifics if stored in tvSpecifics
-        const specifics = item.tvSpecifics as any;
-        if (specifics && specifics.nextAirDate && specifics.nextAirDate.slice(0, 10) === dateStr) {
-          return true;
-        }
-
-        return false;
-      });
+      const todayReleases = filterReleaseRadarItems(combinedItems, dateStr);
 
       if (todayReleases.length === 0) continue;
 
@@ -314,10 +419,7 @@ export async function dispatchDailyReleaseRadar(targetDateIso?: string): Promise
       if (todayReleases.length === 1) {
         const item = todayReleases[0];
         mediaId = item.id;
-        const specifics = item.tvSpecifics as any;
-        const epBadge = specifics?.nextEpisodeBadge || (item.type === "tv" ? "New Episode" : "Digital Premiere");
-
-        title = `${item.title} (${epBadge})`;
+        title = `${item.title} (${item.badge})`;
         body = `Now available today on your watchlist!`;
         targetUrl = `/#detail-${item.type}-${item.id}`;
       } else {

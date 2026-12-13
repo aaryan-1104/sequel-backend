@@ -1,3 +1,5 @@
+import "./src/server/instrument.js";
+import * as Sentry from "@sentry/node";
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -16,6 +18,7 @@ import searchRouter from "./src/server/routes/search.js";
 import recommendationsRouter from "./src/server/routes/recommendations.js";
 import reviewsRouter from "./src/server/routes/reviews.js";
 import notificationsRouter from "./src/server/routes/notifications.js";
+import shareRouter from "./src/server/routes/share.js";
 
 dotenv.config();
 
@@ -120,15 +123,22 @@ app.use("/api", aiRouter);
 app.use("/api", recommendationsRouter);
 app.use("/api", reviewsRouter);
 app.use("/api/notifications", notificationsRouter);
+app.use("/api", shareRouter);
 
 // API 404 fallback handler to ensure /api/* requests return JSON
 app.all("/api/*", (req, res) => {
   return res.status(404).json({ error: `API route ${req.method} ${req.path} not found.` });
 });
 
+// Capture unhandled Express errors before our fallback JSON error responder
+Sentry.setupExpressErrorHandler(app);
+
 // Global error handler for Express API routes
-app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+app.use(async (err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
   console.error("Express handler error:", err);
+  if (process.env.VERCEL && Sentry.isInitialized()) {
+    await Sentry.flush(1500).catch(() => {});
+  }
   if (res.headersSent) {
     return next(err);
   }
