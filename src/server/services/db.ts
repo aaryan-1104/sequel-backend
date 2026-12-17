@@ -54,25 +54,139 @@ const TMDB_GENRES: Record<number, string> = {
   10767: "Talk", 10768: "War & Politics"
 };
 
+const MEDIA_ID_PREFIX_RE = /^(?:tvtime-show-|tvtime-movie-|tmdb-tv-|tmdb-movie-|tmdb-|tvdb-|imdb-|lib-|temp-|custom-|imported-|movie-|tv-)+/i;
+
 export function resolveCanonicalMediaId(item: any): string {
-  const type = item.type || "movie";
+  const rawId = String(item.id || "").trim();
+  const inferredType =
+    item.type ||
+    (rawId.startsWith("tvtime-show-") || rawId.startsWith("tmdb-tv-") || rawId.startsWith("tv-")
+      ? "tv"
+      : "movie");
   if (item.tmdbId || item.tmdb_id) {
-    const tmdbId = String(item.tmdbId || item.tmdb_id).replace(/^(tmdb-)+/, '');
-    return `${type}-tmdb-${tmdbId}`;
+    const tmdbId = String(item.tmdbId || item.tmdb_id).replace(/^(?:tmdb-)+/i, '');
+    return `${inferredType}-tmdb-${tmdbId}`;
   }
   if (item.imdbId || item.imdb_id) {
-    return `${type}-imdb-${item.imdbId || item.imdb_id}`;
+    return `${inferredType}-imdb-${item.imdbId || item.imdb_id}`;
   }
   if (item.tvdbId || item.tvdb_id) {
     return `tv-tvdb-${item.tvdbId || item.tvdb_id}`;
   }
   if (item.sourceId || item.source_id) {
-    const sId = String(item.sourceId || item.source_id);
-    return `${type}-${sId.replace(/^([a-z0-9]+)-/i, '')}`;
+    const sId = String(item.sourceId || item.source_id).trim();
+    const cleanSource = sId.replace(MEDIA_ID_PREFIX_RE, "");
+    return `${inferredType}-${cleanSource || sId}`;
   }
-  const rawId = String(item.id || "").trim();
-  const clean = rawId.replace(/^(tvtime-show-|tvtime-movie-|tmdb-tv-|tmdb-movie-|tmdb-|lib-|temp-|custom-|imported-|movie-|tv-)/i, "");
-  return `${type}-${clean || rawId}`;
+  const clean = rawId.replace(MEDIA_ID_PREFIX_RE, "");
+  return `${inferredType}-${clean || rawId}`;
+}
+
+interface HydratedExternalIds {
+  tmdbId?: string;
+  tvdbId?: string;
+  imdbId?: string;
+  sourceId?: string;
+  all: string[];
+}
+
+async function fetchExternalIdsByMediaIds(mediaIds: string[]): Promise<Map<string, HydratedExternalIds>> {
+  const map = new Map<string, HydratedExternalIds>();
+  if (!db || mediaIds.length === 0) return map;
+
+  const uniqueIds = Array.from(new Set(mediaIds.filter(Boolean)));
+  const CHUNK_SIZE = 400;
+  try {
+    for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+      const rows = await db
+        .select({
+          mediaId: mediaExternalIds.mediaId,
+          provider: mediaExternalIds.provider,
+          externalId: mediaExternalIds.externalId,
+        })
+        .from(mediaExternalIds)
+        .where(inArray(mediaExternalIds.mediaId, chunk));
+
+      for (const r of rows) {
+        let entry = map.get(r.mediaId);
+        if (!entry) {
+          entry = { all: [] };
+          map.set(r.mediaId, entry);
+        }
+        if (r.externalId && !entry.all.includes(r.externalId)) {
+          entry.all.push(r.externalId);
+        }
+        if (r.provider === "tmdb" && !entry.tmdbId) entry.tmdbId = r.externalId;
+        else if (r.provider === "tvdb" && !entry.tvdbId) entry.tvdbId = r.externalId;
+        else if (r.provider === "imdb" && !entry.imdbId) entry.imdbId = r.externalId;
+        else if (r.provider === "source" && !entry.sourceId) entry.sourceId = r.externalId;
+      }
+    }
+  } catch (err: any) {
+    console.warn("[db] fetchExternalIdsByMediaIds warning:", err?.message);
+  }
+  return map;
+}
+
+function formatHydratedLibraryRow(row: any, extMap: Map<string, HydratedExternalIds>) {
+  const meta: any = row.rawMetadata || {};
+  const userProg: any = row.userProgress || {};
+  const ext = extMap.get(row.mediaId);
+  const isTv = row.type === 'tv';
+
+  const mediaIdStr = String(row.mediaId || "");
+  const tmdbFromMediaId = mediaIdStr.match(/^(?:movie|tv)-tmdb-(?:tmdb-)?(\d+)$/i)?.[1];
+  const resolvedTmdbId = ext?.tmdbId || meta.tmdbId || tmdbFromMediaId || undefined;
+  const resolvedTvdbId = ext?.tvdbId || meta.tvdbId || undefined;
+  const resolvedImdbId = ext?.imdbId || meta.imdbId || undefined;
+  const resolvedSourceId = ext?.sourceId || meta.sourceId || row.mediaId;
+  const resolvedLegacyId =
+    meta.legacyId ||
+    (ext?.sourceId ? (isTv ? `tvtime-show-${ext.sourceId}` : ext.sourceId) : undefined);
+
+  const customPoster = userProg.customPoster || meta.customPoster || "";
+  const customBackdrop = userProg.customBackdrop || meta.customBackdrop || "";
+  const effectivePoster = customPoster || row.poster || (row as any).coverUrl || "";
+  const effectiveBackdrop = customBackdrop || row.backdrop || (row as any).backdropUrl || "";
+
+  return {
+    id: row.mediaId,
+    sourceId: resolvedSourceId,
+    legacyId: resolvedLegacyId,
+    tmdbId: resolvedTmdbId ? (String(resolvedTmdbId).startsWith("tmdb-") ? resolvedTmdbId : `tmdb-${resolvedTmdbId}`) : undefined,
+    tvdbId: resolvedTvdbId,
+    imdbId: resolvedImdbId,
+    externalIds: ext?.all || [],
+    title: row.title || "Untitled",
+    type: row.type || "movie",
+    status: row.status || "planned",
+    rating: typeof row.rating === 'number' ? row.rating : null,
+    favorite: Boolean(row.favorite),
+    poster: effectivePoster,
+    backdrop: effectiveBackdrop,
+    coverUrl: effectivePoster,
+    backdropUrl: effectiveBackdrop,
+    ...(customPoster ? { customPoster } : {}),
+    ...(customBackdrop ? { customBackdrop } : {}),
+    releaseDate: row.releaseDate || "",
+    synopsis: row.synopsis || meta.synopsis || meta.overview || "",
+    genres: Array.isArray(row.genres) ? row.genres : [],
+    tags: Array.isArray(row.tags) ? row.tags : [],
+    creators: Array.isArray(row.creators) ? row.creators : (meta.creators || []),
+    platforms: Array.isArray(row.platforms) ? row.platforms : (meta.platforms || []),
+    runtime: row.runtime || meta.runtime || "",
+    progress: row.progress ?? meta.progress ?? 0,
+    userProgress: row.userProgress || null,
+    watchedEpisodes: row.watchedEpisodes || (row.tvSpecifics as any)?.watchedEpisodes || {},
+    tvSpecifics: (row.tvSpecifics as any) || (isTv ? { watchedEpisodes: row.watchedEpisodes || {} } : null),
+    bookSpecifics: row.bookSpecifics || null,
+    movieSpecifics: row.movieSpecifics || meta.movieSpecifics || null,
+    notes: row.notes || "",
+    addedAt: row.addedAt || new Date().toISOString(),
+    lastUpdatedAt: row.lastUpdatedAt || new Date().toISOString(),
+    rawMetadata: meta,
+  };
 }
 
 export function selectBestTmdbMatch(results: any[], targetTitle: string, targetYear?: string | number): any {
@@ -591,43 +705,12 @@ export async function getUserData(userId: string) {
         listItemsGroup.get(item.listId)!.push(item.mediaId);
       }
 
+      const extMap = await fetchExternalIdsByMediaIds(userLibItems.map((r) => String(r.mediaId || "")));
+
       const settings = settingsRows.length > 0 ? settingsRows[0] : null;
 
       const result = {
-        library: userLibItems.map(row => {
-          const meta: any = row.rawMetadata || {};
-          const isTv = row.type === 'tv';
-          return {
-            id: row.mediaId,
-            sourceId: row.mediaId,
-            title: row.title || "Untitled",
-            type: row.type || "movie",
-            status: row.status || "planned",
-            rating: typeof row.rating === 'number' ? row.rating : null,
-            favorite: Boolean(row.favorite),
-            poster: row.poster || (row as any).coverUrl || "",
-            backdrop: row.backdrop || (row as any).backdropUrl || "",
-            coverUrl: row.poster || (row as any).coverUrl || "",
-            backdropUrl: row.backdrop || (row as any).backdropUrl || "",
-            releaseDate: row.releaseDate || "",
-            synopsis: row.synopsis || meta.synopsis || meta.overview || "",
-            genres: Array.isArray(row.genres) ? row.genres : [],
-            tags: Array.isArray(row.tags) ? row.tags : [],
-            creators: Array.isArray(row.creators) ? row.creators : (meta.creators || []),
-            platforms: Array.isArray(row.platforms) ? row.platforms : (meta.platforms || []),
-            runtime: row.runtime || meta.runtime || "",
-            progress: row.progress ?? meta.progress ?? 0,
-            userProgress: row.userProgress || null,
-            watchedEpisodes: row.watchedEpisodes || (row.tvSpecifics as any)?.watchedEpisodes || {},
-            tvSpecifics: (row.tvSpecifics as any) || (isTv ? { watchedEpisodes: row.watchedEpisodes || {} } : null),
-            bookSpecifics: row.bookSpecifics || null,
-            movieSpecifics: row.movieSpecifics || meta.movieSpecifics || null,
-            notes: row.notes || "",
-            addedAt: row.addedAt || new Date().toISOString(),
-            lastUpdatedAt: row.lastUpdatedAt || new Date().toISOString(),
-            rawMetadata: meta,
-          };
-        }),
+        library: userLibItems.map((row) => formatHydratedLibraryRow(row, extMap)),
         diary: diary.map(d => ({
           id: d.id,
           mediaId: d.itemId || (d as any).mediaId || "",
@@ -698,7 +781,57 @@ export async function saveUserItem(userId: string, item: any) {
       const incomingTvdbId = item.tvdbId ? String(item.tvdbId) : null;
       const incomingTmdbId = item.tmdbId ? String(item.tmdbId).replace(/^(tmdb-)+/, '') : null;
       const incomingImdbId = item.imdbId ? String(item.imdbId) : null;
-      const canonicalId = resolveCanonicalMediaId(item);
+      let canonicalId = resolveCanonicalMediaId(item);
+      let existingUserProgress: any = null;
+
+      try {
+        const inferredType = item.type || "movie";
+        const candidateMediaIds = Array.from(
+          new Set(
+            [
+              canonicalId,
+              incomingId,
+              incomingSourceId,
+              item.legacyId ? String(item.legacyId) : null,
+              incomingId ? `${inferredType}-${incomingId.replace(MEDIA_ID_PREFIX_RE, "")}` : null,
+              incomingSourceId ? `${inferredType}-${incomingSourceId.replace(MEDIA_ID_PREFIX_RE, "")}` : null,
+            ].filter(Boolean) as string[]
+          )
+        );
+        const existingUserLib = await db
+          .select({ mediaId: userLibrary.mediaId, userProgress: userLibrary.userProgress })
+          .from(userLibrary)
+          .where(and(eq(userLibrary.userId, userId), inArray(userLibrary.mediaId, candidateMediaIds)))
+          .limit(1);
+        if (existingUserLib.length > 0) {
+          canonicalId = existingUserLib[0].mediaId;
+          existingUserProgress = existingUserLib[0].userProgress || null;
+        }
+      } catch {
+        // Non-blocking fallback
+      }
+
+      const nextCustomPoster =
+        typeof item.customPoster === "string" && item.customPoster.trim()
+          ? item.customPoster.trim()
+          : typeof item.userProgress?.customPoster === "string" && item.userProgress.customPoster.trim()
+            ? item.userProgress.customPoster.trim()
+            : existingUserProgress?.customPoster || undefined;
+
+      const nextCustomBackdrop =
+        typeof item.customBackdrop === "string" && item.customBackdrop.trim()
+          ? item.customBackdrop.trim()
+          : typeof item.userProgress?.customBackdrop === "string" && item.userProgress.customBackdrop.trim()
+            ? item.userProgress.customBackdrop.trim()
+            : existingUserProgress?.customBackdrop || undefined;
+
+      const mergedUserProgressObj = {
+        ...(existingUserProgress && typeof existingUserProgress === "object" ? existingUserProgress : {}),
+        ...(typeof item.userProgress === "object" && item.userProgress ? item.userProgress : {}),
+        ...(nextCustomPoster ? { customPoster: nextCustomPoster } : {}),
+        ...(nextCustomBackdrop ? { customBackdrop: nextCustomBackdrop } : {}),
+      };
+      const finalUserProgress = Object.keys(mergedUserProgressObj).length > 0 ? mergedUserProgressObj : null;
 
       // Smart de-duplication: check if an existing row already exists for this user by ID, sourceId, tvdbId, or tmdbId
       let targetId = incomingId;
@@ -740,7 +873,7 @@ export async function saveUserItem(userId: string, item: any) {
         originalTitle: item.originalTitle || null,
         releaseDate: item.releaseDate || item.firstAirDate || null,
         poster: item.coverUrl || item.poster || null,
-        backdrop: item.backdrop || item.backdropUrl || null,
+        backdrop: item.backdropUrl || item.backdrop || null,
         synopsis: item.synopsis || item.overview || item.notes || null,
         genres: Array.isArray(item.genres) ? item.genres : [],
         creators: Array.isArray(item.creators) ? item.creators : [],
@@ -753,8 +886,12 @@ export async function saveUserItem(userId: string, item: any) {
       }).onConflictDoUpdate({
         target: canonicalMedia.id,
         set: {
-          poster: item.coverUrl || item.poster || sql`canonical_media.poster`,
-          backdrop: item.backdrop || item.backdropUrl || sql`canonical_media.backdrop`,
+          poster: nextCustomPoster
+            ? sql`COALESCE(NULLIF(canonical_media.poster, ''), ${item.coverUrl || item.poster || null})`
+            : (item.coverUrl || item.poster || sql`canonical_media.poster`),
+          backdrop: nextCustomBackdrop
+            ? sql`COALESCE(NULLIF(canonical_media.backdrop, ''), ${item.backdropUrl || item.backdrop || null})`
+            : (item.backdropUrl || item.backdrop || sql`canonical_media.backdrop`),
           synopsis: item.synopsis || item.overview || sql`canonical_media.synopsis`,
           updatedAt: new Date().toISOString()
         }
@@ -785,7 +922,7 @@ export async function saveUserItem(userId: string, item: any) {
         notes: item.notes || null,
         tags: Array.isArray(item.tags) ? item.tags : [],
         watchedEpisodes: item.watchedEpisodes || item.tvSpecifics?.watchedEpisodes || {},
-        userProgress: item.userProgress || null,
+        userProgress: finalUserProgress,
         tvSpecifics: item.tvSpecifics || null,
         bookSpecifics: item.bookSpecifics || null,
         movieSpecifics: item.movieSpecifics || null,
@@ -801,6 +938,7 @@ export async function saveUserItem(userId: string, item: any) {
           notes: item.notes || null,
           tags: Array.isArray(item.tags) ? item.tags : [],
           watchedEpisodes: item.watchedEpisodes || item.tvSpecifics?.watchedEpisodes || {},
+          userProgress: finalUserProgress,
           tvSpecifics: item.tvSpecifics || null,
           bookSpecifics: item.bookSpecifics || null,
           movieSpecifics: item.movieSpecifics || null,
@@ -821,13 +959,13 @@ export async function saveUserItem(userId: string, item: any) {
         status: item.status || "planned",
         rating: typeof item.rating === "number" ? item.rating : null,
         favorite: Boolean(item.favorite),
-        poster: item.coverUrl || item.poster || null,
-        backdrop: item.backdrop || null,
+        poster: nextCustomPoster || item.coverUrl || item.poster || null,
+        backdrop: nextCustomBackdrop || item.backdropUrl || item.backdrop || null,
         releaseDate: item.releaseDate || item.firstAirDate || null,
         genres: Array.isArray(item.genres) ? item.genres : [],
         notes: item.notes || null,
         tags: Array.isArray(item.tags) ? item.tags : [],
-        userProgress: item.userProgress || null,
+        userProgress: finalUserProgress,
         totalEpisodes: typeof item.totalEpisodes === "number" ? item.totalEpisodes : null,
         watchedEpisodes: item.watchedEpisodes || item.tvSpecifics?.watchedEpisodes || {},
         tvSpecifics: item.tvSpecifics || null,
@@ -844,8 +982,8 @@ export async function saveUserItem(userId: string, item: any) {
           status: item.status || "planned",
           rating: typeof item.rating === "number" ? item.rating : null,
           favorite: Boolean(item.favorite),
-          poster: item.coverUrl || item.poster || null,
-          backdrop: item.backdrop || null,
+          poster: nextCustomPoster || item.coverUrl || item.poster || null,
+          backdrop: nextCustomBackdrop || item.backdropUrl || item.backdrop || null,
           notes: item.notes || null,
           genres: Array.isArray(item.genres) ? item.genres : [],
           tags: Array.isArray(item.tags) ? item.tags : [],
@@ -1571,14 +1709,20 @@ export async function getPaginatedLibrary(
       const totalPages = Math.ceil(total / limit);
 
       return {
-        items: items.map(i => ({
-          ...i,
-          coverUrl: i.poster || (i as any).coverUrl || "",
-          backdropUrl: i.backdrop || (i as any).backdropUrl || "",
-          genres: i.genres || [],
-          tags: i.tags || [],
-          watchedEpisodes: i.watchedEpisodes || (i.tvSpecifics as any)?.watchedEpisodes || {},
-        })),
+        items: items.map(i => {
+          const customPoster = (i.userProgress as any)?.customPoster || "";
+          const customBackdrop = (i.userProgress as any)?.customBackdrop || "";
+          return {
+            ...i,
+            coverUrl: customPoster || i.poster || (i as any).coverUrl || "",
+            backdropUrl: customBackdrop || i.backdrop || (i as any).backdropUrl || "",
+            ...(customPoster ? { customPoster } : {}),
+            ...(customBackdrop ? { customBackdrop } : {}),
+            genres: i.genres || [],
+            tags: i.tags || [],
+            watchedEpisodes: i.watchedEpisodes || (i.tvSpecifics as any)?.watchedEpisodes || {},
+          };
+        }),
         pagination: {
           page,
           limit,
@@ -1748,40 +1892,8 @@ export async function getDeltaSyncData(userId: string, since: number | string) {
         )
       );
 
-      const formattedLib = updatedLibrary.map(row => {
-        const meta: any = row.rawMetadata || {};
-        const isTv = row.type === 'tv';
-        return {
-          id: row.mediaId,
-          sourceId: row.mediaId,
-          title: row.title || "Untitled",
-          type: row.type || "movie",
-          status: row.status || "planned",
-          rating: typeof row.rating === 'number' ? row.rating : null,
-          favorite: Boolean(row.favorite),
-          poster: row.poster || (row as any).coverUrl || "",
-          backdrop: row.backdrop || (row as any).backdropUrl || "",
-          coverUrl: row.poster || (row as any).coverUrl || "",
-          backdropUrl: row.backdrop || (row as any).backdropUrl || "",
-          releaseDate: row.releaseDate || "",
-          synopsis: row.synopsis || meta.synopsis || meta.overview || "",
-          genres: Array.isArray(row.genres) ? row.genres : [],
-          tags: Array.isArray(row.tags) ? row.tags : [],
-          creators: Array.isArray(row.creators) ? row.creators : (meta.creators || []),
-          platforms: Array.isArray(row.platforms) ? row.platforms : (meta.platforms || []),
-          runtime: row.runtime || meta.runtime || "",
-          progress: row.progress ?? meta.progress ?? 0,
-          userProgress: row.userProgress || null,
-          watchedEpisodes: row.watchedEpisodes || (row.tvSpecifics as any)?.watchedEpisodes || {},
-          tvSpecifics: (row.tvSpecifics as any) || (isTv ? { watchedEpisodes: row.watchedEpisodes || {} } : null),
-          bookSpecifics: row.bookSpecifics || null,
-          movieSpecifics: row.movieSpecifics || meta.movieSpecifics || null,
-          notes: row.notes || "",
-          addedAt: row.addedAt || new Date().toISOString(),
-          lastUpdatedAt: row.lastUpdatedAt || new Date().toISOString(),
-          rawMetadata: meta,
-        };
-      });
+      const deltaExtMap = await fetchExternalIdsByMediaIds(updatedLibrary.map((r) => String(r.mediaId || "")));
+      const formattedLib = updatedLibrary.map((row) => formatHydratedLibraryRow(row, deltaExtMap));
 
       const formattedDiary = diaryRes.map(d => ({
         id: d.id,
@@ -1967,4 +2079,266 @@ export async function mergeUserData(fromUserId: string, toUserId: string) {
       console.error("PostgreSQL error (mergeUserData):", err.message);
     }
   }
+}
+
+async function fetchUserLibraryItemsByRawIds(userId: string, rawItemIds: string[]): Promise<any[]> {
+  if (!db || rawItemIds.length === 0) return [];
+
+  const candidateSet = new Set<string>();
+  for (const raw of rawItemIds) {
+    if (!raw) continue;
+    candidateSet.add(raw);
+    const stripped = raw.replace(MEDIA_ID_PREFIX_RE, "").trim();
+    if (stripped) {
+      candidateSet.add(stripped);
+      candidateSet.add(`tmdb-${stripped}`);
+      candidateSet.add(`tvtime-show-${stripped}`);
+      candidateSet.add(`tvtime-movie-${stripped}`);
+      candidateSet.add(`movie-tmdb-${stripped}`);
+      candidateSet.add(`tv-tmdb-${stripped}`);
+      candidateSet.add(`movie-tmdb-tmdb-${stripped}`);
+      candidateSet.add(`tv-tmdb-tmdb-${stripped}`);
+    }
+  }
+
+  const candidates = Array.from(candidateSet);
+  const extMatches: string[] = [];
+  const CHUNK = 400;
+  for (let i = 0; i < candidates.length; i += CHUNK) {
+    const chunk = candidates.slice(i, i + CHUNK);
+    const rows = await db
+      .select({ mediaId: mediaExternalIds.mediaId })
+      .from(mediaExternalIds)
+      .where(inArray(mediaExternalIds.externalId, chunk));
+    for (const r of rows) {
+      if (r.mediaId) extMatches.push(r.mediaId);
+    }
+  }
+
+  const targetMediaIds = Array.from(new Set([...candidates, ...extMatches]));
+  const matchedRows: any[] = [];
+  for (let i = 0; i < targetMediaIds.length; i += CHUNK) {
+    const chunk = targetMediaIds.slice(i, i + CHUNK);
+    const rows = await db
+      .select({
+        userId: userLibrary.userId,
+        mediaId: userLibrary.mediaId,
+        status: userLibrary.status,
+        rating: userLibrary.rating,
+        favorite: userLibrary.favorite,
+        progress: userLibrary.progress,
+        notes: userLibrary.notes,
+        tags: userLibrary.tags,
+        watchedEpisodes: userLibrary.watchedEpisodes,
+        userProgress: userLibrary.userProgress,
+        tvSpecifics: userLibrary.tvSpecifics,
+        bookSpecifics: userLibrary.bookSpecifics,
+        movieSpecifics: userLibrary.movieSpecifics,
+        addedAt: userLibrary.addedAt,
+        lastUpdatedAt: userLibrary.lastUpdatedAt,
+        type: canonicalMedia.type,
+        title: canonicalMedia.title,
+        originalTitle: canonicalMedia.originalTitle,
+        releaseDate: canonicalMedia.releaseDate,
+        poster: canonicalMedia.poster,
+        backdrop: canonicalMedia.backdrop,
+        synopsis: canonicalMedia.synopsis,
+        genres: canonicalMedia.genres,
+        creators: canonicalMedia.creators,
+        platforms: canonicalMedia.platforms,
+        runtime: canonicalMedia.runtime,
+        totalEpisodes: canonicalMedia.totalEpisodes,
+        rawMetadata: canonicalMedia.rawMetadata,
+      })
+      .from(userLibrary)
+      .innerJoin(canonicalMedia, eq(userLibrary.mediaId, canonicalMedia.id))
+      .where(
+        and(
+          eq(userLibrary.userId, userId),
+          ne(userLibrary.status, "deleted"),
+          inArray(userLibrary.mediaId, chunk)
+        )
+      );
+    matchedRows.push(...rows);
+  }
+
+  const dedupedRows = Array.from(new Map(matchedRows.map((r) => [r.mediaId, r])).values());
+  const extMap = await fetchExternalIdsByMediaIds(dedupedRows.map((r) => String(r.mediaId || "")));
+  return dedupedRows.map((row) => formatHydratedLibraryRow(row, extMap));
+}
+
+/**
+ * Fetches a single custom list and ONLY the library items belonging to it (with external IDs hydrated),
+ * avoiding full-library sync dumps when opening a list.
+ */
+export async function getCustomListWithItems(
+  userId: string,
+  listId: string
+): Promise<{ list: any | null; items: any[] }> {
+  const rawListId = String(listId || "").trim();
+  if (!rawListId) return { list: null, items: [] };
+  const cleanListId = rawListId.replace(/^list-/, "");
+  const listIdCandidates = Array.from(new Set([rawListId, cleanListId, `list-${cleanListId}`]));
+
+  if (isDatabaseConfigured() && db) {
+    try {
+      const [foundList] = await db
+        .select()
+        .from(customLists)
+        .where(
+          and(
+            eq(customLists.userId, userId),
+            inArray(customLists.id, listIdCandidates),
+            or(eq(customLists.isDeleted, false), isNull(customLists.isDeleted))
+          )
+        )
+        .limit(1);
+
+      if (!foundList) {
+        return { list: null, items: [] };
+      }
+
+      let normalizedIds: string[] = [];
+      try {
+        const normalizedListRows = await db
+          .select({ mediaId: customListItems.mediaId })
+          .from(customListItems)
+          .where(and(eq(customListItems.userId, userId), eq(customListItems.listId, foundList.id)))
+          .orderBy(asc(customListItems.position));
+        normalizedIds = normalizedListRows.map((r) => r.mediaId).filter(Boolean);
+      } catch {
+        // custom_list_items schema may differ in older DB migrations; fall back to custom_lists.item_ids
+      }
+
+      const rawItemIds = Array.isArray(foundList.itemIds) ? foundList.itemIds.map(String) : [];
+      const itemIds = normalizedIds.length > 0 ? normalizedIds : rawItemIds;
+
+      if (itemIds.length === 0) {
+        return {
+          list: { ...foundList, itemIds: [], isPublic: Boolean(foundList.isPublic) },
+          items: [],
+        };
+      }
+
+      const formattedItems = await fetchUserLibraryItemsByRawIds(userId, itemIds);
+
+      return {
+        list: {
+          ...foundList,
+          itemIds,
+          isPublic: Boolean(foundList.isPublic),
+        },
+        items: formattedItems,
+      };
+    } catch (err: any) {
+      console.error("PostgreSQL error (getCustomListWithItems):", err.message);
+    }
+  }
+
+  const fullData = await getUserData(userId);
+  const found = (fullData.customLists || []).find(
+    (l: any) =>
+      l.id === rawListId ||
+      l.id === cleanListId ||
+      l.id === `list-${cleanListId}` ||
+      (l.id && String(l.id).replace(/^list-/, "") === cleanListId)
+  );
+  if (!found) return { list: null, items: [] };
+  const itemIds = new Set((found.itemIds || []).map((x: any) => String(x).replace(MEDIA_ID_PREFIX_RE, "")));
+  const items = (fullData.library || []).filter((i: any) => {
+    const ids = [i.id, i.sourceId, i.legacyId, i.tmdbId, i.tvdbId, ...(i.externalIds || [])]
+      .filter(Boolean)
+      .map((x: any) => String(x).replace(MEDIA_ID_PREFIX_RE, ""));
+    return ids.some((id) => itemIds.has(id));
+  });
+  return { list: found, items };
+}
+
+/**
+ * Fetches ONLY the first `limitPerList` preview items for each requested list ID (or all user lists if omitted),
+ * returning both list metadata (with total itemCount) and the preview items for lightweight My Lists hydration.
+ */
+export async function getCustomListsPreviewItems(
+  userId: string,
+  listIds?: string[],
+  limitPerList = 5
+): Promise<{ lists: any[]; items: any[] }> {
+  const safeLimit = Math.max(1, Math.min(10, Number(limitPerList) || 5));
+  const cleanCandidates = Array.from(
+    new Set(
+      (listIds || [])
+        .filter(Boolean)
+        .flatMap((id) => {
+          const raw = String(id).trim();
+          const clean = raw.replace(/^list-/, "");
+          return [raw, clean, `list-${clean}`];
+        })
+    )
+  );
+
+  if (isDatabaseConfigured() && db) {
+    try {
+      const lists = await db
+        .select()
+        .from(customLists)
+        .where(
+          cleanCandidates.length > 0
+            ? and(
+                eq(customLists.userId, userId),
+                inArray(customLists.id, cleanCandidates),
+                or(eq(customLists.isDeleted, false), isNull(customLists.isDeleted))
+              )
+            : and(
+                eq(customLists.userId, userId),
+                or(eq(customLists.isDeleted, false), isNull(customLists.isDeleted))
+              )
+        );
+
+      const previewRawIds = Array.from(
+        new Set(
+          lists.flatMap((l) => (Array.isArray(l.itemIds) ? l.itemIds.slice(0, safeLimit).map(String) : []))
+        )
+      );
+      const formattedLists = lists.map((l) => {
+        const ids = Array.isArray(l.itemIds) ? l.itemIds.map(String) : [];
+        return {
+          ...l,
+          itemIds: ids,
+          itemCount: ids.length,
+          isPublic: Boolean(l.isPublic),
+        };
+      });
+
+      const items = previewRawIds.length > 0 ? await fetchUserLibraryItemsByRawIds(userId, previewRawIds) : [];
+      return { lists: formattedLists, items };
+    } catch (err: any) {
+      console.error("PostgreSQL error (getCustomListsPreviewItems):", err.message);
+    }
+  }
+
+  const fullData = await getUserData(userId);
+  const candidateSet = new Set(cleanCandidates);
+  const previewCleanIds = new Set<string>();
+  const matchedLists = (fullData.customLists || []).filter(
+    (l: any) => candidateSet.size === 0 || candidateSet.has(l.id)
+  );
+  for (const l of matchedLists) {
+    const ids = Array.isArray(l.itemIds) ? l.itemIds.slice(0, safeLimit) : [];
+    for (const id of ids) {
+      previewCleanIds.add(String(id).replace(MEDIA_ID_PREFIX_RE, ""));
+    }
+  }
+  const items = (fullData.library || []).filter((i: any) => {
+    const ids = [i.id, i.sourceId, i.legacyId, i.tmdbId, i.tvdbId, ...(i.externalIds || [])]
+      .filter(Boolean)
+      .map((x: any) => String(x).replace(MEDIA_ID_PREFIX_RE, ""));
+    return ids.some((id) => previewCleanIds.has(id));
+  });
+  return {
+    lists: matchedLists.map((l: any) => ({
+      ...l,
+      itemCount: Array.isArray(l.itemIds) ? l.itemIds.length : 0,
+    })),
+    items,
+  };
 }

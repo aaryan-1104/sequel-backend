@@ -11,6 +11,8 @@ import {
   getUserData, 
   getDeltaSyncData,
   getPaginatedLibrary,
+  getCustomListWithItems,
+  getCustomListsPreviewItems,
   mergeUserData,
   saveUserData,
   saveUserCustomLists,
@@ -522,6 +524,14 @@ router.post("/sync-get", async (req, res) => {
     return res.status(401).json({ error: "Invalid session." });
   }
 
+  if (scope === "list" && req.body.listId) {
+    const listData = await getCustomListWithItems(userId, String(req.body.listId));
+    return res.json({
+      customLists: listData.list ? [listData.list] : [],
+      library: listData.items || []
+    });
+  }
+
   // 1. If explicit pagination requested (e.g. page=1, limit=50)
   if (page !== undefined || limit !== undefined) {
     const paginated = await getPaginatedLibrary(userId, { page, limit, type, status, search, sortBy });
@@ -571,6 +581,45 @@ router.post("/sync-get", async (req, res) => {
   }
 
   return res.json(data);
+});
+
+// TARGETED CUSTOM LIST FETCH (Returns ONLY one list and its matched library items)
+router.post("/list-items", async (req, res) => {
+  const { token, listId } = req.body;
+  if (!token) {
+    return res.status(401).json({ error: "Unauthorized." });
+  }
+  if (!listId) {
+    return res.status(400).json({ error: "listId is required." });
+  }
+
+  const userId = await getUserIdByToken(token);
+  if (!userId) {
+    return res.status(401).json({ error: "Invalid session." });
+  }
+
+  const listData = await getCustomListWithItems(userId, String(listId));
+  return res.json({
+    list: listData.list,
+    items: listData.items || []
+  });
+});
+
+// TARGETED LIST PREVIEWS FETCH (Returns list metadata + total count + ONLY the first N items per list)
+router.post("/list-previews", async (req, res) => {
+  const { token, listIds, limit = 5 } = req.body;
+  if (!token) {
+    return res.status(401).json({ error: "Unauthorized." });
+  }
+
+  const userId = await getUserIdByToken(token);
+  if (!userId) {
+    return res.status(401).json({ error: "Invalid session." });
+  }
+
+  const parsedIds = Array.isArray(listIds) && listIds.length > 0 ? listIds.map(String) : undefined;
+  const previewData = await getCustomListsPreviewItems(userId, parsedIds, Number(limit) || 5);
+  return res.json(previewData);
 });
 
 // INCREMENTAL DELTA SYNC GET (Only records changed since timestamp)
