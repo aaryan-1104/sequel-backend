@@ -11,5 +11,12 @@
       "src": "/(.*)",
       "dest": "server.ts"
     }
-  ]
+  ],
+  "schedules": {
+    "daily-release-radar": {
+      "schedule": "0 8 * * *",
+      "path": "/api/notifications/dispatch-daily-cron",
+      "requestMethod": "GET"
+    }
+  }
 }

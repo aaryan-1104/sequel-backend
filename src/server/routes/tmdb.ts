@@ -616,8 +616,16 @@ router.all("/tmdb-details", async (req, res) => {
       }
       const imdbId = tmdbData.external_ids?.imdb_id || null;
       
-      const rawSimilar = tmdbData.similar?.results || [];
-      const rawRecommendations = tmdbData.recommendations?.results || [];
+      const rawRecommendations = (tmdbData.recommendations?.results || []).map((item: any, idx: number) => ({
+        ...item,
+        _recSource: 'recommendation',
+        _recRank: idx,
+      }));
+      const rawSimilar = (tmdbData.similar?.results || []).map((item: any, idx: number) => ({
+        ...item,
+        _recSource: 'similar',
+        _recRank: idx,
+      }));
       const combinedSimilarMap = new Map();
       [...rawRecommendations, ...rawSimilar].forEach((item: any) => {
         if (item && item.id && !combinedSimilarMap.has(item.id)) {

@@ -164,18 +164,21 @@ router.post("/test-push", async (req, res) => {
 });
 
 /**
- * POST /api/notifications/dispatch-daily-cron
- * Cron job trigger that finds releases for all subscribed users and pushes alerts
+ * GET / POST /api/notifications/dispatch-daily-cron
+ * Scheduled trigger that finds releases (stored dates + live TVMaze) for all subscribed users and pushes alerts
  */
-router.post("/dispatch-daily-cron", async (req, res) => {
+router.all("/dispatch-daily-cron", async (req, res) => {
   const cronSecret = process.env.CRON_SECRET || process.env.ADMIN_SECRET;
   const authHeader = req.headers.authorization;
 
+  if (!cronSecret && process.env.NODE_ENV === "production") {
+    return res.status(503).json({ success: false, error: "CRON_SECRET is not configured" });
+  }
   if (cronSecret && (!authHeader || authHeader !== `Bearer ${cronSecret}`)) {
     return res.status(401).json({ success: false, error: "Unauthorized cron execution" });
   }
 
-  const targetDateIso = req.body.date || req.query.date as string || undefined;
+  const targetDateIso = (req.body?.date || req.query?.date) as string | undefined;
   const result = await dispatchDailyReleaseRadar(targetDateIso);
 
   return res.json({

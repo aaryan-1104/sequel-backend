@@ -352,6 +352,54 @@ export function filterReleaseRadarItems(
   return matches;
 }
 
+interface TvMazeEpisodeEntry {
+  showName: string;
+  season?: number;
+  number?: number;
+}
+
+function normalizeTitleForSchedule(title: string): string {
+  return String(title || '')
+    .toLowerCase()
+    .replace(/\(\d{4}\)/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+async function fetchTvMazeScheduleForDate(dateStr: string): Promise<Map<string, TvMazeEpisodeEntry>> {
+  const byTitle = new Map<string, TvMazeEpisodeEntry>();
+  const fetchFeed = async (url: string): Promise<any[]> => {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) return data;
+      }
+    } catch (err) {
+      console.warn(`[pushService] TVMaze schedule fetch failed (${url}):`, err);
+    }
+    return [];
+  };
+
+  const [webData, broadcastData] = await Promise.all([
+    fetchFeed(`https://api.tvmaze.com/schedule/web?date=${dateStr}`),
+    fetchFeed(`https://api.tvmaze.com/schedule?country=US&date=${dateStr}`),
+  ]);
+
+  for (const ep of [...webData, ...broadcastData]) {
+    const showName = ep?._embedded?.show?.name || ep?.show?.name || '';
+    const key = normalizeTitleForSchedule(showName);
+    if (!key || byTitle.has(key)) continue;
+    byTitle.set(key, {
+      showName,
+      season: typeof ep?.season === 'number' ? ep.season : undefined,
+      number: typeof ep?.number === 'number' ? ep.number : undefined,
+    });
+  }
+
+  return byTitle;
+}
+
 export async function dispatchDailyReleaseRadar(targetDateIso?: string): Promise<{
   usersChecked: number;
   notificationsSent: number;
@@ -364,6 +412,10 @@ export async function dispatchDailyReleaseRadar(targetDateIso?: string): Promise
     // 1. Get distinct user IDs with active push subscriptions
     const activeSubs = await db.select().from(userPushSubscriptions);
     const userIds = Array.from(new Set(activeSubs.map((s) => s.userId)));
+    if (userIds.length === 0) return { usersChecked: 0, notificationsSent: 0 };
+
+    // Fetch live TVMaze daily schedule once per cron run so shows without cached nextEpisodeAirDate still alert
+    const liveTvMazeByTitle = await fetchTvMazeScheduleForDate(dateStr);
 
     let notificationsSent = 0;
 
@@ -405,8 +457,38 @@ export async function dispatchDailyReleaseRadar(targetDateIso?: string): Promise
       // Canonical rows take precedence if both tables have the item
       const combinedItems: ReleaseRadarCandidate[] = [...canonicalRows, ...legacyRows];
 
-      // 3. Find items releasing today
+      // 3. Find items releasing today (stored dates + live TVMaze schedule)
       const todayReleases = filterReleaseRadarItems(combinedItems, dateStr);
+      const matchedIds = new Set(todayReleases.map((r) => r.id));
+
+      for (const item of combinedItems) {
+        if (!item || !item.id || matchedIds.has(item.id)) continue;
+        if (item.type !== "tv") continue;
+        if (item.status === "completed" || item.status === "abandoned" || item.status === "dropped" || item.status === "deleted") {
+          continue;
+        }
+        const liveMatch = liveTvMazeByTitle.get(normalizeTitleForSchedule(item.title));
+        if (!liveMatch) continue;
+
+        const specifics = (item.tvSpecifics && typeof item.tvSpecifics === "object") ? item.tvSpecifics : {};
+        const watchedMap = (item.watchedEpisodes || specifics.watchedEpisodes || {}) as Record<string, boolean>;
+        if (liveMatch.season && liveMatch.number) {
+          const epKey = `S${liveMatch.season}E${liveMatch.number}`;
+          if (watchedMap[epKey]) continue;
+        }
+        const badge =
+          liveMatch.season && liveMatch.number
+            ? `S${String(liveMatch.season).padStart(2, "0")}E${String(liveMatch.number).padStart(2, "0")}`
+            : "New Episode";
+
+        matchedIds.add(item.id);
+        todayReleases.push({
+          id: item.id,
+          title: item.title,
+          type: item.type,
+          badge,
+        });
+      }
 
       if (todayReleases.length === 0) continue;
 
